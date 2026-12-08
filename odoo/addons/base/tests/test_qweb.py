@@ -799,6 +799,27 @@ class TestQWebBasic(TransactionCase):
         with self.assertRaises(Exception): # NotImplementedError for 'lambda a=open' and Undefined value 'open'.
             self.env['ir.qweb']._render(t.id, values)
 
+    def test_compile_expr_format_strings(self):
+        """ A format string must not walk attributes or items, it would reach module globals. """
+        secret_path = "{0.__self__.__loader__.find_spec.__func__.__globals__[sys].modules[odoo].tools.config.options[admin_passwd]}"
+        for expr in ["'%s'.format(len)" % secret_path, "'{0.name}'.format(o)", "tpl.format(o)"]:
+            with self.subTest(expr=expr):
+                t = self.env['ir.ui.view'].create({
+                    'name': 'test',
+                    'type': 'qweb',
+                    'arch_db': '<t t-name="format-forbidden"><t t-out="%s"/></t>' % expr.replace('"', '&quot;'),
+                })
+                with self.assertRaisesRegex(Exception, r'only allowed on string literals|attribute or item access'):
+                    self.env['ir.qweb']._render(t.id, {'o': self.env.user, 'tpl': 'x'})
+
+    def test_compile_expr_format_strings_allowed(self):
+        t = self.env['ir.ui.view'].create({
+            'name': 'test',
+            'type': 'qweb',
+            'arch_db': """<t t-name="format-allowed"><t t-out="'{:.1f} {}'.format(3.14159, name)"/></t>""",
+        })
+        self.assertEqual(self.env['ir.qweb']._render(t.id, {'name': 'x'}).strip(), '3.1 x')
+
     def test_foreach_iter_list(self):
         t = self.env['ir.ui.view'].create({
             'name': 'test',
