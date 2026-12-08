@@ -14,9 +14,11 @@ condition/math builtins.
 #  - http://code.activestate.com/recipes/286134/
 #  - safe_eval in lp:~xrg/openobject-server/optimize-5.0
 #  - safe_eval in tryton http://hg.tryton.org/hgwebdir.cgi/trytond/rev/bbb5f73319ad
+import ast
 import dis
 import functools
 import logging
+import string
 import sys
 import types
 from opcode import HAVE_ARGUMENT, opmap, opname
@@ -241,6 +243,74 @@ def assert_valid_codeobj(allowed_codes, code_obj, expr):
         if isinstance(const, CodeType):
             assert_valid_codeobj(allowed_codes, const, 'lambda')
 
+_FORMAT_METHODS = ('format', 'format_map')
+
+
+def _format_fields(template):
+    """Yield the name of every replacement field of a format string, including the fields nested in format specs.
+
+    :param str template: format string, for example ``'{0:{width}}'``
+    :raises ValueError: if the string is not a valid format string
+    """
+    for _literal, field, spec, _conversion in string.Formatter().parse(template):
+        if field is not None:
+            yield field
+        if spec:
+            yield from _format_fields(spec)
+
+
+def _uses_format_method(code_obj):
+    """Whether the code object (or a nested one, such as a lambda) refers to ``format`` or ``format_map``.
+
+    The names come from the compiled code, where Python has already normalised the identifiers (NFKC).
+    A check on the source text could be bypassed with look-alike characters.
+    """
+    if any(name in _FORMAT_METHODS for name in code_obj.co_names):
+        return True
+    return any(isinstance(const, CodeType) and _uses_format_method(const) for const in code_obj.co_consts)
+
+
+def assert_safe_format_strings(code_obj, expr, mode="eval"):
+    """Assert that ``str.format`` and ``str.format_map`` can not be used to walk attributes or items.
+
+    ``'{0.__globals__[x]}'.format(obj)`` follows attribute and index paths at runtime. The path is part of the
+    string constant, not of the compiled code, so ``assert_no_dunder_name`` does not see it, and it starts at any
+    object that is available, for example the builtin ``len``.
+
+    ``format`` and ``format_map`` are therefore only allowed when:
+
+    - the receiver is a string literal, optionally wrapped as ``Markup('...')``, and
+    - no replacement field of that literal, including the ones nested in format specs, contains ``.`` or ``[``.
+
+    :param code_obj: compiled code object of ``expr``
+    :type code_obj: CodeType
+    :param str expr: source of the expression
+    :param str mode: compilation mode of ``expr``
+    :raises ValueError: in case of a ``format`` call that is not allowed
+    """
+    if not _uses_format_method(code_obj):
+        return
+
+    for node in ast.walk(ast.parse(expr, mode=mode)):
+        # Look at the attribute itself, not only at calls: ``f = '...'.format`` is checked as well.
+        if not (isinstance(node, ast.Attribute) and node.attr in _FORMAT_METHODS):
+            continue
+        receiver = node.value
+        if (
+            isinstance(receiver, ast.Call)
+            and isinstance(receiver.func, ast.Name)
+            and receiver.func.id == 'Markup'
+            and len(receiver.args) == 1
+            and not receiver.keywords
+        ):
+            receiver = receiver.args[0]
+        if not (isinstance(receiver, ast.Constant) and isinstance(receiver.value, str)):
+            raise ValueError("%s() is only allowed on string literals: %r" % (node.attr, expr))
+        for field in _format_fields(receiver.value):
+            if '.' in field or '[' in field:
+                raise ValueError("attribute or item access in format field {%s}: %r" % (field, expr))
+
+
 def test_expr(expr, allowed_codes, mode="eval", filename=None):
     """test_expr(expression, allowed_codes[, mode[, filename]]) -> code_object
 
@@ -263,6 +333,7 @@ def test_expr(expr, allowed_codes, mode="eval", filename=None):
     except Exception as e:
         raise ValueError('"%s" while compiling\n%r' % (ustr(e), expr))
     assert_valid_codeobj(allowed_codes, code_obj, expr)
+    assert_safe_format_strings(code_obj, expr, mode=mode)
     return code_obj
 
 
