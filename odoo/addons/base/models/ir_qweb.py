@@ -381,7 +381,7 @@ from psycopg2.extensions import TransactionRollbackError
 
 from odoo import api, models, tools
 from odoo.tools import config, safe_eval, pycompat, SUPPORTED_DEBUGGER
-from odoo.tools.safe_eval import assert_valid_codeobj, _BUILTINS, to_opcodes, _EXPR_OPCODES, _BLACKLIST
+from odoo.tools.safe_eval import assert_safe_format_strings, assert_valid_codeobj, _BUILTINS, to_opcodes, _EXPR_OPCODES, _BLACKLIST
 from odoo.tools.json import scriptsafe
 from odoo.tools.misc import str2bool
 from odoo.tools.image import image_data_uri
@@ -1192,7 +1192,10 @@ class IrQWeb(models.AbstractModel):
 
         expression = self._compile_expr_tokens(tokens, ALLOWED_KEYWORD, raise_on_missing=raise_on_missing)
 
-        assert_valid_codeobj(_SAFE_QWEB_OPCODES, compile(expression, '<>', 'eval'), expr)
+        code_obj = compile(expression, '<>', 'eval')
+        assert_valid_codeobj(_SAFE_QWEB_OPCODES, code_obj, expr)
+        # Check the source: the rewritten expression has its names replaced (`Markup` becomes `values['Markup']`).
+        assert_safe_format_strings(code_obj, f"({expr or ''})")
 
         return f"({expression})"
 
