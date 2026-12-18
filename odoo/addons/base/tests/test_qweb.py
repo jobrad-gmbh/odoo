@@ -820,6 +820,35 @@ class TestQWebBasic(TransactionCase):
         })
         self.assertEqual(self.env['ir.qweb']._render(t.id, {'name': 'x'}).strip(), '3.1 x')
 
+    def test_compile_expr_format_strings_markup(self):
+        """ Markup('...').format(...) is rewritten by the compiler to values.get('Markup')(...).format(...).
+        The format check must therefore run on the source, not on the rewritten expression,
+        or this is rejected as a non-literal receiver. """
+        IrQweb = self.env['ir.qweb']
+        expr_namespace = IrQweb._compile_expr("Markup('<b>{}</b>').format(name)")
+
+        compiled = compile("def test(values):\n  values['result'] = %s" % expr_namespace, '<test>', 'exec')
+        globals_dict = IrQweb._IrQWeb__prepare_globals()
+        functions = {}
+        unsafe_eval(compiled, globals_dict, functions)
+
+        values = {'Markup': markupsafe.Markup, 'name': 'x'}
+        functions['test'](values)
+
+        self.assertEqual(values['result'], markupsafe.Markup('<b>x</b>'))
+
+    def test_compile_expr_format_strings_markup_forbidden(self):
+        """ Wrapping the receiver in Markup must not be a way around the format check. """
+        for expr in [
+            "Markup('{0.name}').format(o)",  # attribute access in a field of a Markup literal
+            "Markup('{0[env]}').format(o)",  # item access
+            "Markup(name).format(o)",  # Markup of a value that is not a string literal
+            "Markup('{}', 1).format(o)",  # not the plain Markup('...') form
+        ]:
+            with self.subTest(expr=expr):
+                with self.assertRaisesRegex(ValueError, r'only allowed on string literals|attribute or item access'):
+                    self.env['ir.qweb']._compile_expr(expr)
+
     def test_foreach_iter_list(self):
         t = self.env['ir.ui.view'].create({
             'name': 'test',
