@@ -10,7 +10,9 @@ from odoo.exceptions import RedirectWarning, UserError, ValidationError
 from odoo.tests import tagged
 from odoo.tests.common import TransactionCase, BaseCase
 from odoo.tools import mute_logger
-from odoo.tools.safe_eval import safe_eval, const_eval, expr_eval
+from markupsafe import Markup
+
+from odoo.tools.safe_eval import safe_eval, const_eval, expr_eval, test_python_expr
 from odoo.addons.base.tests.common import TransactionCaseWithUserDemo
 
 
@@ -95,6 +97,75 @@ class TestSafeEval(BaseCase):
         # no dunder
         with self.assertRaises(NameError):
             safe_eval("self.__name__", {'self': self}, mode="exec")
+
+    def test_06_safe_eval_format_strings_forbidden(self):
+        """ str.format and str.format_map follow attribute and item paths at runtime. The path is inside a
+        string constant, so the dunder name check does not see it: they must not reach module globals. """
+        secret_path = "{0.__self__.__loader__.find_spec.__func__.__globals__[sys].modules[odoo].tools.config.options[admin_passwd]}"
+        error = r'only allowed on string literals|attribute or item access in format field'
+
+        for expr in [
+            "'%s'.format(len)" % secret_path,
+            "'{0.__init__.__globals__[odoo]}'.format(time)",
+            "'{0[env]}'.format(o)",
+            "'{0.name}'.format(o)",
+            "'{f.__globals__}'.format_map({'f': o})",
+            "Markup('{0.name}').format(o)",
+            "Markup('{0.name}', o).format(o)",
+            "'{:{0.name}}'.format(o)",  # replacement field nested in the format spec
+            "str.format('{0.name}', o)",  # receiver is not a literal
+            "tpl.format(o)",
+            "('{0.' + 'name}').format(o)",
+            "list(map('{0.name}'.format, [o]))",  # attribute is used without a call
+            "(lambda: '{0.name}'.format(o))()",  # nested code object
+            "'{0.name}'.\uff46ormat(o)",  # look-alike character, python normalises it to `format`
+        ]:
+            for mode in ('eval', 'exec'):
+                # in exec mode the expression is the right-hand side of an assignment
+                code = expr if mode == 'eval' else 'result = %s' % expr
+                with self.subTest(expr=expr, mode=mode):
+                    with self.assertRaisesRegex(ValueError, error):
+                        safe_eval(code, {'o': self, 'tpl': 'x', 'time': 1}, locals_dict={'Markup': Markup}, mode=mode)
+
+                    # the check also runs where code is validated without being evaluated, for example server actions:
+                    # test_python_expr returns the error message, any non-empty message would be truthy
+                    self.assertRegex(test_python_expr(code, mode=mode), error)
+
+    def test_07_safe_eval_format_strings_allowed(self):
+        """ Formatting that does not walk attributes or items keeps working. """
+        for expr, expected in [
+            ("'{:.2f}'.format(x)", '3.14'),
+            ("'{0:03d}'.format(n)", '007'),
+            ("'{} {}'.format(a, b)", 'a b'),
+            ("'{name}'.format(name=a)", 'a'),
+            ("'{0!r}'.format(a)", "'a'"),
+            ("'{:>{width}}'.format(a, width=3)", '  a'),
+            ("Markup('<b>{}</b>').format(a)", Markup('<b>a</b>')),
+            ("'%s' % a", 'a'),
+            ("o.format_price(1)", 'price'),  # a method that only has `format` in its name
+        ]:
+            for mode in ('eval', 'exec'):
+                code = expr if mode == 'eval' else 'result = %s' % expr
+                with self.subTest(expr=expr, mode=mode):
+                    values = {
+                        'x': 3.14159, 'n': 7, 'a': 'a', 'b': 'b', 'Markup': Markup,
+                        'o': type('Obj', (), {'format_price': lambda self, v: 'price'})(),
+                    }
+                    if mode == 'eval':
+                        result = safe_eval(code, values)
+                    else:
+                        safe_eval(code, values, mode='exec', nocopy=True)
+                        result = values['result']
+                    self.assertEqual(result, expected)
+                    self.assertFalse(test_python_expr(code, mode=mode), 'a valid expression returns no message')
+
+    def test_08_safe_eval_format_check_relies_on_missing_builtins(self):
+        """ The format check looks for the attribute name `format`. `getattr(x, 'format')` or `vars(str)['format']`
+        would reach the method without that name. Neither is available in safe_eval: keep it that way. """
+        for expr in ["getattr('{0.name}', 'format')(1)", "vars(str)['format']('{0.name}', 1)"]:
+            with self.subTest(expr=expr):
+                with self.assertRaisesRegex(ValueError, 'NameError'):
+                    safe_eval(expr)
 
 
 # samples use effective TLDs from the Mozilla public suffix
